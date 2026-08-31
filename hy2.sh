@@ -1,6 +1,6 @@
 #!/bin/bash
 # Hysteria2 Automated Installation & Management Script
-# 特性: 端口跳跃 / 防断流调优 / WARP SOCKS5 按需分流 / 保护 WARP 与 BBR 的无痕卸载
+# 特性: 端口跳跃 / 防断流调优 / WARP SOCKS5 智能检测与分流 / 保护无痕卸载
 
 GREEN="\033[32m"
 RED="\033[31m"
@@ -207,13 +207,12 @@ EOF
     fi
 }
 
-# ================= SOCKS5 分流关联函数 =================
+# ================= SOCKS5 分流检测与配置模块 =================
 resolve_site_rule() {
     local input="$1"
     local lower=$(echo "$input" | tr '[:upper:]' '[:lower:]' | xargs)
     case "$lower" in
         netflix|openai|chatgpt|google|youtube|twitter|facebook|instagram|tiktok|telegram|spotify|disney|hbo|amazon|apple|microsoft|github|reddit|discord|twitch|steam|linuxdo)
-            # 常见特定网站强行修正（如 linux.do 这种极可能不在大包里的特定词，转为后缀匹配）
             if [[ "$lower" == "linuxdo" || "$lower" == "linux.do" ]]; then
                 echo "suffix:linux.do"
             elif [[ "$lower" == "chatgpt" ]]; then
@@ -223,7 +222,6 @@ resolve_site_rule() {
             fi
             ;;
         *)
-            # 如果包含 '.' 则作为 suffix 匹配，否则作为 keyword 匹配
             if [[ "$lower" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
                 echo "suffix:${lower}"
             else
@@ -236,7 +234,6 @@ resolve_site_rule() {
 download_geo_data() {
     echo -e "${YELLOW}正在从官方拉取最新 geosite/geoip 规则数据库...${RESET}"
     mkdir -p /etc/hysteria
-    # 结合国内机容错，通过加速源拉取 v2ray 社区版规则
     curl -fsSL -o /etc/hysteria/geosite.dat https://ghfast.top/https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
     curl -fsSL -o /etc/hysteria/geoip.dat https://ghfast.top/https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
     
@@ -247,33 +244,60 @@ download_geo_data() {
     fi
 }
 
+check_warp_status() {
+    WARP_INTERFACE_MSG="${RED}未发现 WARP/wgcf 接口${RESET}"
+    WARP_PORT_MSG="${RED}未监听${RESET}"
+
+    # 检测底层网卡接口
+    if ip link show | grep -qiE "cloudflarewarp|wgcf|warp"; then
+        WARP_INTERFACE_MSG="${GREEN}已存在相关网卡接口 (WARP/wgcf 等)${RESET}"
+    elif command -v warp-cli &> /dev/null; then
+        WARP_INTERFACE_MSG="${YELLOW}已安装 warp-cli (接口未启动)${RESET}"
+    fi
+
+    # 检测本地 40000 端口是否建立监听
+    if ss -nlt | grep -q ":40000"; then
+        WARP_PORT_MSG="${GREEN}已被监听运行 (127.0.0.1:40000)${RESET}"
+    fi
+}
+
 setup_warp_socks5() {
-    if ! command -v warp-cli &> /dev/null; then
-        echo -e "${YELLOW}未检测到 WARP 客户端，准备自动安装...${RESET}"
+    echo -e "${YELLOW}正在探测系统内 WARP 接口与客户端状态...${RESET}"
+    
+    if command -v warp-cli &> /dev/null; then
+        echo -e "${GREEN}✓ 探测到系统已安装官方 warp-cli 客户端。${RESET}"
+    elif ip link show | grep -qiE "wgcf|cloudflarewarp"; then
+        echo -e "${GREEN}✓ 探测到系统内已存在第三方 WARP/wgcf 网卡接口！${RESET}"
+        echo -e "${YELLOW}脚本跳过官方 warp-cli 安装。请确保第三方工具已启用 SOCKS5 并监听端口 40000。${RESET}"
+        return 0
+    else
+        echo -e "${YELLOW}未检测到任何 WARP 接口，准备自动安装官方 warp-cli...${RESET}"
         if command -v apt-get &> /dev/null; then
             curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
             echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list > /dev/null
             apt-get update -y
             apt-get install -y cloudflare-warp
         else
-            echo -e "${RED}当前系统不支持自动安装 WARP (非 Debian/Ubuntu)。请手动部署 WARP socks5 后再启用分流。${RESET}"
+            echo -e "${RED}当前系统(非 Debian/Ubuntu)不支持自动安装官方 WARP。请手动部署第三方 SOCKS5 服务。${RESET}"
             return 1
         fi
     fi
 
-    echo -e "${YELLOW}正在初始化并配置 WARP 为 SOCKS5 代理模式 (端口 40000)...${RESET}"
-    warp-cli --accept-tos registration new 2>/dev/null || warp-cli --accept-tos register 2>/dev/null || true
-    warp-cli --accept-tos mode proxy 2>/dev/null || warp-cli --accept-tos set-mode proxy 2>/dev/null
-    warp-cli --accept-tos proxy port 40000 2>/dev/null || warp-cli --accept-tos set-proxy-port 40000 2>/dev/null
-    warp-cli --accept-tos connect 2>/dev/null
-    
-    sleep 3
-    if warp-cli --accept-tos status 2>/dev/null | grep -qi "Connected"; then
-        echo -e "${GREEN}✓ WARP SOCKS5 代理已启动并连接成功 (127.0.0.1:40000)${RESET}"
-        return 0
-    else
-        echo -e "${RED}✗ WARP 连接异常，请后续通过 warp-cli status 手动排查。${RESET}"
-        return 1
+    if command -v warp-cli &> /dev/null; then
+        echo -e "${YELLOW}正在将 warp-cli 初始化配置为 SOCKS5 代理模式 (端口 40000)...${RESET}"
+        warp-cli --accept-tos registration new 2>/dev/null || warp-cli --accept-tos register 2>/dev/null || true
+        warp-cli --accept-tos mode proxy 2>/dev/null || warp-cli --accept-tos set-mode proxy 2>/dev/null
+        warp-cli --accept-tos proxy port 40000 2>/dev/null || warp-cli --accept-tos set-proxy-port 40000 2>/dev/null
+        warp-cli --accept-tos connect 2>/dev/null
+        
+        sleep 3
+        if warp-cli --accept-tos status 2>/dev/null | grep -qi "Connected"; then
+            echo -e "${GREEN}✓ WARP SOCKS5 代理已连接成功 (127.0.0.1:40000)${RESET}"
+            return 0
+        else
+            echo -e "${RED}✗ WARP 连接异常，分流规则可能失效。请尝试运行 warp-cli status 检查。${RESET}"
+            return 1
+        fi
     fi
 }
 
@@ -333,7 +357,7 @@ EOF
 EOF
     fi
 
-    # 持久化存储供第 3 项管理使用
+    # 持久化存储供管理页面使用
     cat > /etc/hysteria/.install_info << EOF
 DOMAIN=$DOMAIN
 SERVER_PORT=$SERVER_PORT
@@ -356,27 +380,31 @@ manage_warp_split() {
     fi
     
     source /etc/hysteria/.install_info
+    check_warp_status
     
-    echo -e "${CYAN}===== SOCKS5 (WARP) 分流规则管理 =====${RESET}"
+    echo -e "${CYAN}===== SOCKS5 (WARP) 分流规则状态中心 =====${RESET}"
     if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
-        echo -e "当前状态: ${GREEN}已启用${RESET}"
-        echo -e "当前规则: ${YELLOW}$SPLIT_SITES_RAW${RESET}"
+        echo -e "核心分流状态: ${GREEN}已启用${RESET}"
+        echo -e "当前拦截目标: ${YELLOW}$SPLIT_SITES_RAW${RESET}"
     else
-        echo -e "当前状态: ${YELLOW}未启用 (全量直连)${RESET}"
+        echo -e "核心分流状态: ${YELLOW}未启用 (全量直连)${RESET}"
     fi
-    echo -e "${CYAN}======================================${RESET}"
+    echo -e "系统 WARP 网卡: ${WARP_INTERFACE_MSG}"
+    echo -e "SOCKS5 出口:    ${WARP_PORT_MSG}"
+    echo -e "${CYAN}============================================${RESET}"
     
-    read -p "是否需要开启/修改 WARP SOCKS5 分流? (y 开启并设置规则 / n 关闭分流并直连): " ENABLE_SPLIT
-    if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
+    read -p "是否需要重置/开启 WARP SOCKS5 分流? (y 开启分流 / n 关闭并恢复直连): " USER_ENABLE_SPLIT
+    if [[ "$USER_ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
         if setup_warp_socks5; then
             download_geo_data
             echo -e "\n请输入需要走 WARP 分流的网站，用逗号分隔。"
             echo "支持: netflix, openai, disney, linux.do, example.com 等"
             read -p "分流网站列表: " SPLIT_SITES_RAW
+            ENABLE_SPLIT="y"
         else
             ENABLE_SPLIT="n"
             SPLIT_SITES_RAW=""
-            echo -e "${YELLOW}WARP 设置失败，已自动回退到关闭分流状态。${RESET}"
+            echo -e "${YELLOW}设置失败，已自动回退到关闭分流状态。${RESET}"
         fi
     else
         ENABLE_SPLIT="n"
@@ -386,7 +414,7 @@ manage_warp_split() {
 
     generate_config
     systemctl restart hysteria-server
-    echo -e "${GREEN}✓ 分流规则已生效，Hysteria2 服务已重启！${RESET}"
+    echo -e "${GREEN}✓ 配置文件重写完成，Hysteria2 服务已重新加载！${RESET}"
     sleep 3
 }
 
@@ -397,8 +425,7 @@ install_hysteria2() {
     generate_password
     get_port
     
-    # 安装时询问是否顺便配置分流
-    echo -e "${CYAN}===== WARP SOCKS5 分流设置 =====${RESET}"
+    echo -e "${CYAN}===== SOCKS5 (WARP) 分流初步设置 =====${RESET}"
     read -p "是否立即配置 WARP SOCKS5 流媒体/AI 网站分流? [y/N]: " ENABLE_SPLIT
     if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
         if setup_warp_socks5; then
@@ -507,7 +534,7 @@ show_client_config() {
     read -n 1 -s -r -p "按任意键返回主菜单..."
 }
 
-# ================= 彻底卸载与环境清理 (保护 WARP) =================
+# ================= 彻底无痕卸载 (保护 WARP 环境) =================
 uninstall_hysteria2() {
     echo -e "${YELLOW}开始执行 Hysteria2 彻底无痕卸载程序...${RESET}"
 
@@ -555,11 +582,10 @@ uninstall_hysteria2() {
     fi
 
     echo -e "${GREEN}======================================================${RESET}"
-    echo -e "${GREEN} 卸载完成！Hysteria 2 及所有规则痕迹已彻底清除。${RESET}"
-    echo -e "${GREEN} 注意：我们没有触碰您的 WARP 环境，它依然保留在系统中。${RESET}"
+    echo -e "${GREEN} 卸载完成！Hysteria 2 核心及所有规则痕迹已彻底清除。${RESET}"
+    echo -e "${GREEN} 注意：我们没有触碰您的 WARP 接口或配置文件，环境安好无损。${RESET}"
     echo -e "${GREEN}======================================================${RESET}"
     
-    # 删除自身
     rm -f "$(readlink -f "$0")"
     exit 0
 }
@@ -569,11 +595,11 @@ show_menu() {
     while true; do
         clear
         echo -e "${GREEN}======================================================${RESET}"
-        echo -e "${GREEN}      Hysteria 2 自动化部署与管理脚本 (定制分流版)          ${RESET}"
+        echo -e "${GREEN}      Hysteria 2 自动化部署与管理脚本 (智能分流检测版)      ${RESET}"
         echo -e "${GREEN}======================================================${RESET}"
-        echo -e "${CYAN} 1.${RESET} 安装 Hysteria 2 (支持端口跳跃与分流设置)"
-        echo -e "${CYAN} 2.${RESET} 彻底无痕卸载 Hysteria 2 (绝对不删除 WARP 环境)"
-        echo -e "${CYAN} 3.${RESET} 管理 SOCKS5 (WARP) 分流规则 (为当前节点新增/修改/关闭分流)"
+        echo -e "${CYAN} 1.${RESET} 安装 Hysteria 2 (支持端口跳跃防 QoS 与按需分流)"
+        echo -e "${CYAN} 2.${RESET} 彻底无痕卸载 Hysteria 2 (独立清除，绝不破坏 WARP)"
+        echo -e "${CYAN} 3.${RESET} 管理 WARP 分流规则 (实时探测 SOCKS5 运行状态与接口)"
         echo -e "${CYAN} 0.${RESET} 退出脚本"
         echo -e "${GREEN}======================================================${RESET}"
         echo ""
@@ -585,7 +611,7 @@ show_menu() {
                 install_hysteria2
                 ;;
             2)
-                read -p "确定要彻底卸载 Hysteria 2 吗？[y/N]: " confirm
+                read -p "确定要彻底无痕卸载 Hysteria 2 吗？[y/N]: " confirm
                 if [[ "$confirm" =~ ^[Yy]$ ]]; then uninstall_hysteria2; fi
                 ;;
             3)
