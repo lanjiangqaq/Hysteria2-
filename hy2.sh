@@ -1,6 +1,6 @@
 #!/bin/bash
-# Hysteria2 Automated Installation & Management Script
-# 特性: 端口跳跃 / 防断流调优 / WARP SOCKS5 智能检测与分流 / 保护无痕卸载
+# Hysteria2 Automated Installation & Management Script (IPv4 终极防断流与无痕卸载版 - BBR 安全保护)
+# 特性: 端口跳跃 / NAT 防断流调优 / 强制 IPv4 / 深度无痕级卸载 / 保护系统原有 BBR 配置
 
 GREEN="\033[32m"
 RED="\033[31m"
@@ -40,31 +40,6 @@ detect_os() {
     fi
 }
 
-install_packages() {
-    detect_os
-    echo -e "${YELLOW}检测到操作系统: $DETECTED_OS $OS_VERSION${RESET}"
-
-    if command -v apt-get &> /dev/null; then
-        apt-get update -y
-        apt-get install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute2 cron lsb-release gnupg
-    elif command -v yum &> /dev/null; then
-        yum update -y
-        yum install -y epel-release
-        yum install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute cronie redhat-lsb-core gnupg
-    elif command -v dnf &> /dev/null; then
-        dnf update -y
-        dnf install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute cronie redhat-lsb-core gnupg
-    else
-        echo -e "${RED}错误: 未找到支持的包管理器，请手动安装依赖。${RESET}"
-        exit 1
-    fi
-
-    if command -v systemctl &> /dev/null; then
-        systemctl enable crond 2>/dev/null || systemctl enable cron 2>/dev/null
-        systemctl start crond 2>/dev/null || systemctl start cron 2>/dev/null
-    fi
-}
-
 get_user_input() {
     echo -e "${CYAN}===== 基础配置信息获取 =====${RESET}"
 
@@ -78,21 +53,62 @@ get_user_input() {
     done
 
     while true; do
-        read -p "请输入您的合法邮箱 (用于 Let's Encrypt 通知，例如 admin@example.com): " EMAIL
+        read -p "请输入您的合法邮箱 (用于接收证书到期通知，例如 admin@example.com): " EMAIL
         if [[ -n "$EMAIL" && "$EMAIL" =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$ ]]; then
             break
         else
-            echo -e "${RED}错误: 邮箱格式不合法，请重新输入。${RESET}"
+            echo -e "${RED}错误: 邮箱格式不合法，请重新输入标准的邮箱地址。${RESET}"
         fi
     done
 
     echo -e "${CYAN}===== 伪装站点设置 =====${RESET}"
+    echo "说明: 当防火墙或审查者主动探测您的节点时，服务端将向其展示该网站的内容。"
     read -p "请输入防主动探测的伪装网站 URL (默认: https://www.tesla.com): " MASQUERADE_URL
+
     if [ -z "$MASQUERADE_URL" ]; then
         MASQUERADE_URL="https://www.tesla.com"
     elif [[ ! "$MASQUERADE_URL" =~ ^https?:// ]]; then
         MASQUERADE_URL="https://${MASQUERADE_URL}"
     fi
+    echo -e "${CYAN}============================${RESET}"
+}
+
+install_packages() {
+    detect_os
+    echo "检测到操作系统: $DETECTED_OS $OS_VERSION"
+
+    if command -v apt-get &> /dev/null; then
+        apt-get update -y
+        apt-get install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute2 cron
+    elif command -v yum &> /dev/null; then
+        yum update -y
+        yum install -y epel-release
+        yum install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute cronie
+    elif command -v dnf &> /dev/null; then
+        dnf update -y
+        dnf install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute cronie
+    elif command -v zypper &> /dev/null; then
+        zypper refresh
+        zypper install -y curl wget openssl gawk ca-certificates socat lsof iptables iproute2 cron
+    elif command -v pacman &> /dev/null; then
+        pacman -Syu --noconfirm
+        pacman -S --noconfirm curl wget openssl gawk ca-certificates socat lsof iptables iproute2 cronie
+    else
+        echo "错误: 未找到支持的包管理器，请手动安装依赖。"
+        exit 1
+    fi
+
+    if command -v systemctl &> /dev/null; then
+        systemctl enable crond 2>/dev/null || systemctl enable cron 2>/dev/null
+        systemctl start crond 2>/dev/null || systemctl start cron 2>/dev/null
+    fi
+}
+
+check_systemd() {
+    if ! command -v systemctl &> /dev/null; then
+        return 1
+    fi
+    return 0
 }
 
 generate_password() {
@@ -114,11 +130,12 @@ get_port() {
     fi
 
     if ! [[ "$SERVER_PORT" =~ ^[0-9]+$ ]] || [ "$SERVER_PORT" -lt 1 ] || [ "$SERVER_PORT" -gt 65535 ]; then
-        echo -e "${RED}错误: 端口必须是 1-65535 之间的数字${RESET}"
+        echo "错误: 端口必须是 1-65535 之间的数字"
         exit 1
     fi
 
     echo -e "${CYAN}===== 端口跳跃 (Port Hopping) =====${RESET}"
+    echo "说明: 启用端口跳跃有效防止运营商对单端口的 QoS 限速或阻断。"
     read -p "是否启用端口跳跃功能? [y/N]: " ENABLE_PORT_HOP
     if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then
         while true; do
@@ -133,46 +150,75 @@ get_port() {
                     PORT_RANGE_COLON="${PORT_START}:${PORT_END}"
                     break
                 else
-                    echo -e "${RED}错误: 端口范围无效 (起始需小于结束)${RESET}"
+                    echo -e "${RED}错误: 端口范围无效 (必须在 1-65535 之间，且起始端口需小于结束端口)${RESET}"
                 fi
             else
                 echo -e "${RED}错误: 格式不正确，请输入形如 30000-50000 的范围${RESET}"
             fi
         done
     fi
+    echo -e "${CYAN}===================================${RESET}"
 }
 
 # ================= 真实 IP 探测与域名校验 =================
 check_domain_and_ip() {
-    echo -e "${YELLOW}正在探测本机物理公网 IPv4 并校验 DNS 解析...${RESET}"
+    echo -e "${CYAN}===== 网络环境与真实 IP 强制检测 =====${RESET}"
+    echo -e "${YELLOW}正在穿透虚拟网卡，探测本机物理公网 IPv4...${RESET}"
 
     DEFAULT_IFACE=$(ip -4 route ls | awk '/default/ && !/wg|warp|tun|tailscale/ {print $5; exit}')
     if [ -z "$DEFAULT_IFACE" ]; then DEFAULT_IFACE=$(ip -4 route ls | awk '/default/ {print $5; exit}'); fi
     REAL_IPV4=$(curl -s --interface "$DEFAULT_IFACE" -4 https://ipv4.icanhazip.com 2>/dev/null)
     if [ -z "$REAL_IPV4" ]; then REAL_IPV4=$(curl -s -4 https://ipv4.icanhazip.com 2>/dev/null); fi
 
+    echo -e "物理网卡 IPv4: ${GREEN}${REAL_IPV4:-未分配}${RESET}"
+    echo -e "${YELLOW}正在通过公共 DNS 请求 $DOMAIN 的解析记录...${RESET}"
+
     DOMAIN_IPV4=$(curl -sH "accept: application/dns-json" "https://cloudflare-dns.com/dns-query?name=$DOMAIN&type=A" | grep -oP '(?<="data":")[^"]*' | grep -E "^([0-9]{1,3}\.){3}[0-9]{1,3}$" | head -n 1)
     DOMAIN_IPV6=$(curl -sH "accept: application/dns-json" "https://cloudflare-dns.com/dns-query?name=$DOMAIN&type=AAAA" | grep -oP '(?<="data":")[^"]*' | grep -E "^[0-9a-fA-F:]+$" | head -n 1)
 
+    echo -e "域名解析 IPv4: ${GREEN}${DOMAIN_IPV4:-未解析}${RESET}"
+
     if [ -n "$DOMAIN_IPV6" ]; then
-        echo -e "${RED}严重警告: 域名存在 AAAA(IPv6) 记录，将导致纯 IPv4 环境下验证超时！请去 DNS 面板删除。${RESET}"
+        echo -e "${RED}========================================================================${RESET}"
+        echo -e "${RED} 严重警告: 您的域名仍然配置了真实的 AAAA (IPv6) 解析记录: ${DOMAIN_IPV6} ${RESET}"
+        echo -e "${RED} 因为您的 VPS 是纯 IPv4 环境，该记录必定导致证书申请超时，客户端也无法连接！${RESET}"
+        echo -e "${RED} 请务必前往域名托管商删除所有 AAAA 记录，等待1-2分钟后再试。${RESET}"
+        echo -e "${RED}========================================================================${RESET}"
         exit 1
     fi
 
     if [ -n "$REAL_IPV4" ] && [ "$REAL_IPV4" == "$DOMAIN_IPV4" ]; then
-        echo -e "${GREEN}✓ 域名解析强制校验通过。${RESET}"
+        echo -e "${GREEN}✓ 域名解析强制校验通过！记录正确指向了本机的原生 IPv4。${RESET}"
     else
-        echo -e "${RED}✗ 警告: 域名解析的 IP 与本机物理 IP 不匹配！${RESET}"
-        read -p "是否强制继续申请证书？(极大概率失败) [y/N]: " FORCE_CONTINUE
-        if [[ ! "$FORCE_CONTINUE" =~ ^[Yy]$ ]]; then exit 1; fi
+        echo -e "${RED}✗ 警告: 域名解析的 IP 与本机原生物理 IP 不匹配！${RESET}"
+        read -p "是否强制继续尝试申请证书？(极大概率失败) [y/N]: " FORCE_CONTINUE
+        if [[ ! "$FORCE_CONTINUE" =~ ^[Yy]$ ]]; then
+            echo -e "${YELLOW}已终止安装。请修正 DNS 解析设置后再试。${RESET}"
+            exit 1
+        fi
     fi
+    echo -e "${CYAN}======================================${RESET}"
 }
 
-# ================= 防火墙放行 =================
+# ================= 防火墙放行与专有 NAT 防断流优化 =================
 config_firewall_and_nat() {
-    echo -e "${YELLOW}正在配置防火墙放行 80 与 UDP 端口...${RESET}"
-    systemctl stop nginx apache2 httpd caddy 2>/dev/null || true
+    echo -e "${YELLOW}正在检测并释放 80 端口占用情况...${RESET}"
+    systemctl stop nginx 2>/dev/null || true
+    systemctl stop apache2 2>/dev/null || true
+    systemctl stop httpd 2>/dev/null || true
+    systemctl stop caddy 2>/dev/null || true
 
+    if command -v lsof >/dev/null 2>&1; then
+        PORT_80_PIDS=$(lsof -t -i:80 || true)
+        if [ -n "$PORT_80_PIDS" ]; then
+            for pid in $PORT_80_PIDS; do
+                kill -9 "$pid" 2>/dev/null || true
+            done
+            sleep 2
+        fi
+    fi
+
+    echo -e "${YELLOW}正在配置系统防火墙放行 80 端口及 Hysteria UDP 端口...${RESET}"
     if command -v ufw >/dev/null 2>&1; then
         ufw allow 80/tcp >/dev/null 2>&1
         ufw allow ${SERVER_PORT}/udp >/dev/null 2>&1
@@ -196,7 +242,9 @@ config_firewall_and_nat() {
         fi
     fi
 
+    # 仅针对 UDP 连接跟踪表进行隔离优化，绝不触碰 TCP 拥塞控制与 BBR
     if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then
+        echo -e "${YELLOW}正在优化 UDP 连接跟踪参数 (防断流机制，不影响现有 BBR)...${RESET}"
         cat > /etc/sysctl.d/99-hysteria-nat.conf << EOF
 net.netfilter.nf_conntrack_max = 2097152
 net.netfilter.nf_conntrack_udp_timeout = 60
@@ -207,104 +255,62 @@ EOF
     fi
 }
 
-# ================= SOCKS5 分流检测与配置模块 =================
-resolve_site_rule() {
-    local input="$1"
-    local lower=$(echo "$input" | tr '[:upper:]' '[:lower:]' | xargs)
-    case "$lower" in
-        netflix|openai|chatgpt|google|youtube|twitter|facebook|instagram|tiktok|telegram|spotify|disney|hbo|amazon|apple|microsoft|github|reddit|discord|twitch|steam|linuxdo)
-            if [[ "$lower" == "linuxdo" || "$lower" == "linux.do" ]]; then
-                echo "suffix:linux.do"
-            elif [[ "$lower" == "chatgpt" ]]; then
-                echo "geosite:openai"
-            else
-                echo "geosite:${lower}"
-            fi
-            ;;
-        *)
-            if [[ "$lower" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]]; then
-                echo "suffix:${lower}"
-            else
-                echo "domain-keyword:${lower}"
-            fi
-            ;;
-    esac
-}
+# ================= 核心安装与配置生成 =================
+install_hysteria2() {
+    get_user_input
+    echo "开始安装依赖包..."
+    install_packages
+    echo "生成随机密码..."
+    generate_password
+    echo "获取端口配置..."
+    get_port
 
-download_geo_data() {
-    echo -e "${YELLOW}正在从官方拉取最新 geosite/geoip 规则数据库...${RESET}"
-    mkdir -p /etc/hysteria
-    curl -fsSL -o /etc/hysteria/geosite.dat https://ghfast.top/https://github.com/v2fly/domain-list-community/releases/latest/download/dlc.dat
-    curl -fsSL -o /etc/hysteria/geoip.dat https://ghfast.top/https://github.com/v2fly/geoip/releases/latest/download/geoip.dat
-    
-    if [ -s /etc/hysteria/geosite.dat ] && [ -s /etc/hysteria/geoip.dat ]; then
-        echo -e "${GREEN}✓ 规则数据库下载成功${RESET}"
-    else
-        echo -e "${RED}✗ 规则数据库下载失败，可能导致 geosite/geoip 分流失效！${RESET}"
-    fi
-}
+    check_domain_and_ip
 
-check_warp_status() {
-    WARP_INTERFACE_MSG="${RED}未发现 WARP/wgcf 接口${RESET}"
-    WARP_PORT_MSG="${RED}未监听${RESET}"
-
-    # 检测底层网卡接口
-    if ip link show | grep -qiE "cloudflarewarp|wgcf|warp"; then
-        WARP_INTERFACE_MSG="${GREEN}已存在相关网卡接口 (WARP/wgcf 等)${RESET}"
-    elif command -v warp-cli &> /dev/null; then
-        WARP_INTERFACE_MSG="${YELLOW}已安装 warp-cli (接口未启动)${RESET}"
+    echo "下载并安装 Hysteria2 官方核心..."
+    if ! bash <(curl -fsSL https://get.hy2.sh/); then
+        echo "错误: Hysteria2 安装失败"
+        exit 1
     fi
 
-    # 检测本地 40000 端口是否建立监听
-    if ss -nlt | grep -q ":40000"; then
-        WARP_PORT_MSG="${GREEN}已被监听运行 (127.0.0.1:40000)${RESET}"
-    fi
-}
-
-setup_warp_socks5() {
-    echo -e "${YELLOW}正在探测系统内 WARP 接口与客户端状态...${RESET}"
-    
-    if command -v warp-cli &> /dev/null; then
-        echo -e "${GREEN}✓ 探测到系统已安装官方 warp-cli 客户端。${RESET}"
-    elif ip link show | grep -qiE "wgcf|cloudflarewarp"; then
-        echo -e "${GREEN}✓ 探测到系统内已存在第三方 WARP/wgcf 网卡接口！${RESET}"
-        echo -e "${YELLOW}脚本跳过官方 warp-cli 安装。请确保第三方工具已启用 SOCKS5 并监听端口 40000。${RESET}"
-        return 0
-    else
-        echo -e "${YELLOW}未检测到任何 WARP 接口，准备自动安装官方 warp-cli...${RESET}"
-        if command -v apt-get &> /dev/null; then
-            curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg
-            echo "deb [signed-by=/usr/share/keyrings/cloudflare-warp-archive-keyring.gpg] https://pkg.cloudflareclient.com/ $(lsb_release -cs) main" | tee /etc/apt/sources.list.d/cloudflare-client.list > /dev/null
-            apt-get update -y
-            apt-get install -y cloudflare-warp
-        else
-            echo -e "${RED}当前系统(非 Debian/Ubuntu)不支持自动安装官方 WARP。请手动部署第三方 SOCKS5 服务。${RESET}"
-            return 1
-        fi
+    echo "部署 acme.sh 证书管理工具..."
+    if [ ! -f "/root/.acme.sh/acme.sh" ]; then
+        curl https://get.acme.sh | sh -s email="$EMAIL"
     fi
 
-    if command -v warp-cli &> /dev/null; then
-        echo -e "${YELLOW}正在将 warp-cli 初始化配置为 SOCKS5 代理模式 (端口 40000)...${RESET}"
-        warp-cli --accept-tos registration new 2>/dev/null || warp-cli --accept-tos register 2>/dev/null || true
-        warp-cli --accept-tos mode proxy 2>/dev/null || warp-cli --accept-tos set-mode proxy 2>/dev/null
-        warp-cli --accept-tos proxy port 40000 2>/dev/null || warp-cli --accept-tos set-proxy-port 40000 2>/dev/null
-        warp-cli --accept-tos connect 2>/dev/null
-        
-        sleep 3
-        if warp-cli --accept-tos status 2>/dev/null | grep -qi "Connected"; then
-            echo -e "${GREEN}✓ WARP SOCKS5 代理已连接成功 (127.0.0.1:40000)${RESET}"
-            return 0
-        else
-            echo -e "${RED}✗ WARP 连接异常，分流规则可能失效。请尝试运行 warp-cli status 检查。${RESET}"
-            return 1
-        fi
+    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
+    /root/.acme.sh/acme.sh --register-account -m "$EMAIL" --server letsencrypt >/dev/null 2>&1
+
+    ACME_PRE_HOOK="systemctl stop nginx 2>/dev/null || true; systemctl stop apache2 2>/dev/null || true; systemctl stop httpd 2>/dev/null || true; systemctl stop caddy 2>/dev/null || true;"
+    ACME_POST_HOOK="systemctl start nginx 2>/dev/null || true; systemctl start apache2 2>/dev/null || true; systemctl start httpd 2>/dev/null || true; systemctl start caddy 2>/dev/null || true;"
+
+    eval "$ACME_PRE_HOOK"
+    config_firewall_and_nat
+
+    echo "为 $DOMAIN 申请 TLS 证书 (强制开启 IPv4 监听模式)..."
+    if ! /root/.acme.sh/acme.sh --issue -d "$DOMAIN" --standalone --listen-v4 -k ec-256 \
+        --pre-hook "$ACME_PRE_HOOK" \
+        --post-hook "$ACME_POST_HOOK"; then
+        echo -e "${RED}错误: 证书申请失败。请确认 80 端口完全开放且云服务商(控制台)防火墙未阻拦。${RESET}"
+        exit 1
     fi
-}
 
-generate_config() {
-    local STREAM_RW=$(awk -v min=16777216 -v max=33554432 'BEGIN{srand(); print int(min+rand()*(max-min+1))}')
-    local CONN_RW=$(awk -v min=33554432 -v max=83886080 'BEGIN{srand(); print int(min+rand()*(max-min+1))}')
+    mkdir -p /etc/hysteria/
+    /root/.acme.sh/acme.sh --install-cert -d "$DOMAIN" --ecc \
+        --key-file /etc/hysteria/server.key \
+        --fullchain-file /etc/hysteria/server.crt \
+        --reloadcmd "systemctl restart hysteria-server"
 
+    if id hysteria &> /dev/null; then
+        chown -R hysteria:hysteria /etc/hysteria
+    fi
+    chmod 600 /etc/hysteria/server.key
+    chmod 644 /etc/hysteria/server.crt
+
+    STREAM_RW=$(awk -v min=16777216 -v max=33554432 'BEGIN{srand(); print int(min+rand()*(max-min+1))}')
+    CONN_RW=$(awk -v min=33554432 -v max=83886080 'BEGIN{srand(); print int(min+rand()*(max-min+1))}')
+
+    echo "创建 Hysteria2 服务端配置文件..."
     cat > /etc/hysteria/config.yaml << EOF
 listen: :$SERVER_PORT
 
@@ -329,157 +335,23 @@ quic:
   maxConnReceiveWindow: $CONN_RW
 EOF
 
-    # 动态写入分流规则 (ACL)
-    if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
-        cat >> /etc/hysteria/config.yaml << EOF
-
-outbounds:
-  - name: warp_socks5
-    type: socks5
-    socks5:
-      addr: 127.0.0.1:40000
-
-acl:
-  inline:
-EOF
-        IFS=',' read -ra SITE_ARR <<< "$SPLIT_SITES_RAW"
-        for site in "${SITE_ARR[@]}"; do
-            local site_trimmed=$(echo "$site" | xargs)
-            if [ -z "$site_trimmed" ]; then continue; fi
-            local rule=$(resolve_site_rule "$site_trimmed")
-            echo "    - warp_socks5(${rule})" >> /etc/hysteria/config.yaml
-        done
-        
-        cat >> /etc/hysteria/config.yaml << EOF
-    - direct(all)
-  geosite: /etc/hysteria/geosite.dat
-  geoip: /etc/hysteria/geoip.dat
-EOF
-    fi
-
-    # 持久化存储供管理页面使用
+    # 保存关键配置信息以便卸载时精准清理网络规则
     cat > /etc/hysteria/.install_info << EOF
 DOMAIN=$DOMAIN
 SERVER_PORT=$SERVER_PORT
-HYSTERIA_PASSWORD=$HYSTERIA_PASSWORD
-MASQUERADE_URL=$MASQUERADE_URL
 ENABLE_PORT_HOP=$ENABLE_PORT_HOP
 PORT_HOP_RANGE=$PORT_HOP_RANGE
 PORT_RANGE_COLON=$PORT_RANGE_COLON
-ENABLE_SPLIT=$ENABLE_SPLIT
-SPLIT_SITES_RAW=$SPLIT_SITES_RAW
 EOF
-}
 
-manage_warp_split() {
-    clear
-    if [ ! -f /etc/hysteria/.install_info ]; then
-        echo -e "${RED}未检测到 Hysteria2 安装信息，请先执行菜单 [1] 完成部署。${RESET}"
-        sleep 2
-        return
-    fi
-    
-    source /etc/hysteria/.install_info
-    check_warp_status
-    
-    echo -e "${CYAN}===== SOCKS5 (WARP) 分流规则状态中心 =====${RESET}"
-    if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
-        echo -e "核心分流状态: ${GREEN}已启用${RESET}"
-        echo -e "当前拦截目标: ${YELLOW}$SPLIT_SITES_RAW${RESET}"
-    else
-        echo -e "核心分流状态: ${YELLOW}未启用 (全量直连)${RESET}"
-    fi
-    echo -e "系统 WARP 网卡: ${WARP_INTERFACE_MSG}"
-    echo -e "SOCKS5 出口:    ${WARP_PORT_MSG}"
-    echo -e "${CYAN}============================================${RESET}"
-    
-    read -p "是否需要重置/开启 WARP SOCKS5 分流? (y 开启分流 / n 关闭并恢复直连): " USER_ENABLE_SPLIT
-    if [[ "$USER_ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
-        if setup_warp_socks5; then
-            download_geo_data
-            echo -e "\n请输入需要走 WARP 分流的网站，用逗号分隔。"
-            echo "支持: netflix, openai, disney, linux.do, example.com 等"
-            read -p "分流网站列表: " SPLIT_SITES_RAW
-            ENABLE_SPLIT="y"
-        else
-            ENABLE_SPLIT="n"
-            SPLIT_SITES_RAW=""
-            echo -e "${YELLOW}设置失败，已自动回退到关闭分流状态。${RESET}"
-        fi
-    else
-        ENABLE_SPLIT="n"
-        SPLIT_SITES_RAW=""
-        echo -e "${YELLOW}已关闭分流规则，所有流量将默认直连本机网络。${RESET}"
-    fi
-
-    generate_config
-    systemctl restart hysteria-server
-    echo -e "${GREEN}✓ 配置文件重写完成，Hysteria2 服务已重新加载！${RESET}"
-    sleep 3
-}
-
-# ================= 核心安装主函数 =================
-install_hysteria2() {
-    get_user_input
-    install_packages
-    generate_password
-    get_port
-    
-    echo -e "${CYAN}===== SOCKS5 (WARP) 分流初步设置 =====${RESET}"
-    read -p "是否立即配置 WARP SOCKS5 流媒体/AI 网站分流? [y/N]: " ENABLE_SPLIT
-    if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then
-        if setup_warp_socks5; then
-            download_geo_data
-            echo "请输入需分流的网站 (逗号分隔，例如 netflix, openai, linux.do): "
-            read -p "分流列表: " SPLIT_SITES_RAW
-        else
-            ENABLE_SPLIT="n"
-        fi
-    else
-        ENABLE_SPLIT="n"
-        SPLIT_SITES_RAW=""
-    fi
-
-    check_domain_and_ip
-
-    echo "下载并安装 Hysteria2 官方核心..."
-    if ! bash <(curl -fsSL https://get.hy2.sh/); then
-        echo -e "${RED}错误: Hysteria2 安装失败${RESET}"; exit 1
-    fi
-
-    echo "部署 acme.sh 证书..."
-    if [ ! -f "/root/.acme.sh/acme.sh" ]; then curl https://get.acme.sh | sh -s email="$EMAIL"; fi
-    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt
-    /root/.acme.sh/acme.sh --register-account -m "$EMAIL" --server letsencrypt >/dev/null 2>&1
-
-    ACME_PRE_HOOK="systemctl stop nginx apache2 httpd caddy 2>/dev/null || true;"
-    ACME_POST_HOOK="systemctl start nginx apache2 httpd caddy 2>/dev/null || true;"
-    eval "$ACME_PRE_HOOK"
-    config_firewall_and_nat
-
-    if ! /root/.acme.sh/acme.sh --issue -d "$DOMAIN" --standalone --listen-v4 -k ec-256 \
-        --pre-hook "$ACME_PRE_HOOK" --post-hook "$ACME_POST_HOOK"; then
-        echo -e "${RED}证书申请失败！请检查 80 端口与防火墙。${RESET}"; exit 1
-    fi
-
-    mkdir -p /etc/hysteria/
-    /root/.acme.sh/acme.sh --install-cert -d "$DOMAIN" --ecc \
-        --key-file /etc/hysteria/server.key \
-        --fullchain-file /etc/hysteria/server.crt \
-        --reloadcmd "systemctl restart hysteria-server"
-
-    chown -R hysteria:hysteria /etc/hysteria 2>/dev/null || true
-    chmod 600 /etc/hysteria/server.key
-    chmod 644 /etc/hysteria/server.crt
-
-    generate_config
-
+    echo "启动 Hysteria2 服务及配置网络规则..."
     if check_systemd; then
         systemctl daemon-reload
         systemctl enable hysteria-server.service
         systemctl restart hysteria-server.service
 
         if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then
+            echo "加载并持久化端口跳跃 (iptables) 规则..."
             IPTABLES_PATH=$(command -v iptables)
             cat > /etc/systemd/system/hysteria-porthop.service << EOF
 [Unit]
@@ -499,134 +371,237 @@ EOF
             systemctl daemon-reload
             systemctl enable hysteria-porthop.service
             systemctl restart hysteria-porthop.service
-            HOP_STATUS="已启用 (范围: ${PORT_HOP_RANGE} -> ${SERVER_PORT})"
+            HOP_STATUS="已启用 (跳跃范围: ${PORT_HOP_RANGE} -> 主端口: ${SERVER_PORT})"
         else
             HOP_STATUS="未启用"
         fi
         sleep 2
     else
-        HOP_STATUS="不支持 Systemd，请手动运行"
+        echo "请手动启动 Hysteria2 服务"
+        HOP_STATUS="未启用 (不支持 Systemd)"
     fi
 
     show_client_config
+    check_service_status
+}
+
+# ================= 状态检查与信息输出 =================
+check_service_status() {
+    echo -e "${CYAN}===== 服务状态 =====${RESET}"
+    if command -v systemctl &> /dev/null; then
+        if systemctl is-active --quiet hysteria-server.service; then
+            echo -e "${GREEN}✓ Hysteria2 主服务运行正常${RESET}"
+        else
+            echo -e "${RED}✗ Hysteria2 主服务未运行，请执行 journalctl -u hysteria-server -e 查看日志${RESET}"
+        fi
+        if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then
+            if systemctl is-active --quiet hysteria-porthop.service; then
+                echo -e "${GREEN}✓ Hysteria2 端口跳跃防火墙规则已成功加载${RESET}"
+            else
+                echo -e "${RED}✗ Hysteria2 端口跳跃防火墙规则加载失败${RESET}"
+            fi
+        fi
+    fi
+    echo -e "${CYAN}===================${RESET}"
 }
 
 show_client_config() {
-    local MPORT_PARAM=""
-    if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then MPORT_PARAM="&mport=${PORT_HOP_RANGE}"; fi
-    local SPLIT_STATUS="未启用"
-    if [[ "$ENABLE_SPLIT" =~ ^[Yy]$ ]]; then SPLIT_STATUS="已启用 (拦截规则: ${SPLIT_SITES_RAW})"; fi
+    if [[ "$ENABLE_PORT_HOP" =~ ^[Yy]$ ]]; then
+        local MPORT_PARAM="&mport=${PORT_HOP_RANGE}"
+    else
+        local MPORT_PARAM=""
+    fi
 
     local connection_link="${HYSTERIA_PASSWORD}@${DOMAIN}:${SERVER_PORT}/?sni=${DOMAIN}${MPORT_PARAM}#${DOMAIN}"
 
-    echo -e "\n${GREEN}===== Hysteria2 安装与配置完成 =====${RESET}"
+    echo
+    echo -e "${GREEN}===== Hysteria2 安装与配置完成 =====${RESET}"
+    echo
     echo -e "${CYAN}=========== 配置参数 =============${RESET}"
     echo -e "服务器域名 (SNI): ${YELLOW}${DOMAIN}${RESET}"
     echo -e "主监听端口      : ${YELLOW}${SERVER_PORT}${RESET}"
     echo -e "端口跳跃状态    : ${YELLOW}${HOP_STATUS}${RESET}"
-    echo -e "WARP分流状态    : ${YELLOW}${SPLIT_STATUS}${RESET}"
     echo -e "密码            : ${YELLOW}${HYSTERIA_PASSWORD}${RESET}"
     echo -e "服务端伪装站    : ${YELLOW}${MASQUERADE_URL}${RESET}"
     echo -e "${CYAN}==================================${RESET}"
-    echo -e "\n${CYAN}连接链接 (URI 格式 - 支持直接复制或导入):${RESET}"
-    echo -e "${GREEN}hysteria2://${connection_link}${RESET}\n"
-    
-    read -n 1 -s -r -p "按任意键返回主菜单..."
+    echo
+    echo -e "${CYAN}连接链接 (URI 格式 - 支持直接复制或导入):${RESET}"
+    echo -e "${GREEN}hysteria2://${connection_link}${RESET}"
+    echo
 }
 
-# ================= 彻底无痕卸载 (保护 WARP 环境) =================
+# ================= 彻底卸载与环境清理 (深度无痕且不影响系统 BBR) =================
 uninstall_hysteria2() {
     echo -e "${YELLOW}开始执行 Hysteria2 彻底无痕卸载程序...${RESET}"
 
+    # 1. 提取安装信息
+    if [ -f /etc/hysteria/.install_info ]; then
+        # shellcheck disable=SC1091
+        source /etc/hysteria/.install_info
+    fi
+
+    # 2. 彻底清理端口跳跃 Systemd 服务
     if command -v systemctl &> /dev/null; then
+        echo -e "${YELLOW}正在清理端口跳跃守护进程及规则...${RESET}"
         systemctl stop hysteria-porthop.service 2>/dev/null || true
         systemctl disable hysteria-porthop.service 2>/dev/null || true
         rm -f /etc/systemd/system/hysteria-porthop.service
+        rm -f /etc/systemd/system/multi-user.target.wants/hysteria-porthop.service
     fi
 
+    # 3. 动态遍历清除 iptables / ufw / firewalld 所有残余网络规则
+    echo -e "${YELLOW}正在物理清空系统防火墙与 NAT 转发规则...${RESET}"
     if command -v iptables &> /dev/null; then
         while iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep -q "REDIRECT"; do
             RULE_NUM=$(iptables -t nat -L PREROUTING -n --line-numbers 2>/dev/null | grep "REDIRECT" | head -n 1 | awk '{print $1}')
             iptables -t nat -D PREROUTING "$RULE_NUM" 2>/dev/null || break
         done
-        source /etc/hysteria/.install_info 2>/dev/null || true
-        if [ -n "$SERVER_PORT" ]; then iptables -D INPUT -p udp --dport "$SERVER_PORT" -j ACCEPT 2>/dev/null || true; fi
-        if [ -n "$PORT_RANGE_COLON" ]; then iptables -D INPUT -p udp --dport "$PORT_RANGE_COLON" -j ACCEPT 2>/dev/null || true; fi
+
+        if [ -n "$SERVER_PORT" ]; then
+            iptables -D INPUT -p udp --dport "$SERVER_PORT" -j ACCEPT 2>/dev/null || true
+        fi
+        if [ -n "$PORT_RANGE_COLON" ]; then
+            iptables -D INPUT -p udp --dport "$PORT_RANGE_COLON" -j ACCEPT 2>/dev/null || true
+        fi
         iptables -D INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
     fi
 
+    if command -v ufw &> /dev/null && ufw status | grep -qw "active"; then
+        ufw delete allow 80/tcp >/dev/null 2>&1 || true
+        if [ -n "$SERVER_PORT" ]; then
+            ufw delete allow "${SERVER_PORT}/udp" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$PORT_RANGE_COLON" ]; then
+            ufw delete allow "${PORT_RANGE_COLON}/udp" >/dev/null 2>&1 || true
+        fi
+    fi
+
+    if command -v firewall-cmd &> /dev/null && systemctl is-active --quiet firewalld; then
+        firewall-cmd --permanent --remove-port=80/tcp >/dev/null 2>&1 || true
+        if [ -n "$SERVER_PORT" ]; then
+            firewall-cmd --permanent --remove-port="${SERVER_PORT}/udp" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$PORT_HOP_RANGE" ]; then
+            firewall-cmd --permanent --remove-port="${PORT_HOP_RANGE}/udp" >/dev/null 2>&1 || true
+        fi
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+
+    # 4. 中止 Hysteria 官方服务及所有守护单元
     if command -v systemctl &> /dev/null; then
+        echo -e "${YELLOW}正在中止并注销 Hysteria 主系统服务...${RESET}"
         systemctl stop hysteria-server.service 2>/dev/null || true
+        systemctl stop hysteria-server@*.service 2>/dev/null || true
         systemctl disable hysteria-server.service 2>/dev/null || true
+        systemctl disable hysteria-server@*.service 2>/dev/null || true
         rm -f /etc/systemd/system/hysteria-server.service
+        rm -f /etc/systemd/system/hysteria-server@.service
+        rm -f /lib/systemd/system/hysteria-server.service
+        rm -f /lib/systemd/system/hysteria-server@.service
+        rm -f /etc/systemd/system/multi-user.target.wants/hysteria-server.service
         systemctl daemon-reload
         systemctl reset-failed 2>/dev/null || true
     fi
 
-    pkill -9 -f hysteria 2>/dev/null || true
+    # 5. 终止所有运行中残留进程
+    if pgrep -f hysteria &> /dev/null; then
+        pkill -9 -f hysteria
+    fi
 
+    # 6. 调用官方移除命令
     if command -v curl &> /dev/null; then
         bash <(curl -fsSL https://get.hy2.sh/) --remove 2>/dev/null || true
     fi
 
+    # 7. 仅清理专属的 NAT 临时配置文件，不执行全局覆盖，确保 BBR 完整保留
+    echo -e "${YELLOW}正在清理专属 NAT 配置 (保留系统原有 BBR 拥塞控制配置)...${RESET}"
     rm -f /etc/sysctl.d/99-hysteria-nat.conf
-    rm -rf /etc/hysteria /var/log/hysteria /usr/local/bin/hysteria
-    
-    if [ -f "/root/.acme.sh/acme.sh" ]; then /root/.acme.sh/acme.sh --uninstall >/dev/null 2>&1 || true; fi
-    rm -rf /root/.acme.sh
 
+    # 8. 物理销毁文件系统残余目录
+    echo -e "${YELLOW}正在销毁程序二进制、证书实体与数据目录...${RESET}"
+    rm -f /usr/local/bin/hysteria
+    rm -f /usr/bin/hysteria
+    rm -rf /etc/hysteria
+    rm -rf /usr/local/etc/hysteria
+    rm -rf /var/log/hysteria
+    rm -rf /run/hysteria
+    rm -rf /var/run/hysteria
+
+    # 9. 彻底清理 acme.sh 证书环境与计划任务
+    echo -e "${YELLOW}正在清理 acme.sh 环境及定时续期计划任务...${RESET}"
+    if [ -f "/root/.acme.sh/acme.sh" ]; then
+        /root/.acme.sh/acme.sh --uninstall >/dev/null 2>&1 || true
+    fi
+    rm -rf /root/.acme.sh
+    rm -rf /root/.acme.sh_bak*
+    
     if command -v crontab &> /dev/null; then
         for u in root $(cut -f1 -d: /etc/passwd); do
             crontab -u "$u" -l 2>/dev/null | grep -v 'acme.sh' | crontab -u "$u" - 2>/dev/null || true
         done
     fi
 
+    # 10. 删除专用系统用户
+    if id hysteria &>/dev/null; then
+        userdel -r hysteria 2>/dev/null || userdel hysteria 2>/dev/null || true
+        groupdel hysteria 2>/dev/null || true
+    fi
+
+    # 11. 清理日志
+    echo -e "${YELLOW}正在清理系统运行日志痕迹...${RESET}"
+    if command -v journalctl &> /dev/null; then
+        journalctl --rotate >/dev/null 2>&1 || true
+        journalctl --vacuum-time=1s -u hysteria-server >/dev/null 2>&1 || true
+        journalctl --vacuum-time=1s -u hysteria-porthop >/dev/null 2>&1 || true
+    fi
+
+    # 12. 脚本自毁
+    SCRIPT_PATH=$(readlink -f "$0")
+    rm -f "$SCRIPT_PATH"
+
     echo -e "${GREEN}======================================================${RESET}"
-    echo -e "${GREEN} 卸载完成！Hysteria 2 核心及所有规则痕迹已彻底清除。${RESET}"
-    echo -e "${GREEN} 注意：我们没有触碰您的 WARP 接口或配置文件，环境安好无损。${RESET}"
+    echo -e "${GREEN} 卸载完成！Hysteria 2、防火墙规则、证书环境、计划任务${RESET}"
+    echo -e "${GREEN} 及系统服务痕迹已彻底无痕清除，系统 BBR 配置完好无损。${RESET}"
     echo -e "${GREEN}======================================================${RESET}"
-    
-    rm -f "$(readlink -f "$0")"
     exit 0
 }
 
 # ================= 主控制菜单 =================
 show_menu() {
-    while true; do
-        clear
-        echo -e "${GREEN}======================================================${RESET}"
-        echo -e "${GREEN}      Hysteria 2 自动化部署与管理脚本 (智能分流检测版)      ${RESET}"
-        echo -e "${GREEN}======================================================${RESET}"
-        echo -e "${CYAN} 1.${RESET} 安装 Hysteria 2 (支持端口跳跃防 QoS 与按需分流)"
-        echo -e "${CYAN} 2.${RESET} 彻底无痕卸载 Hysteria 2 (独立清除，绝不破坏 WARP)"
-        echo -e "${CYAN} 3.${RESET} 管理 WARP 分流规则 (实时探测 SOCKS5 运行状态与接口)"
-        echo -e "${CYAN} 0.${RESET} 退出脚本"
-        echo -e "${GREEN}======================================================${RESET}"
-        echo ""
+    clear
+    echo -e "${GREEN}======================================================${RESET}"
+    echo -e "${GREEN}      Hysteria 2 自动化部署与管理脚本 (完善防断流版)        ${RESET}"
+    echo -e "${GREEN}======================================================${RESET}"
+    echo -e "${CYAN} 1.${RESET} 安装 Hysteria 2 (端口跳跃防 QoS / NAT 深度防断流优化)"
+    echo -e "${CYAN} 2.${RESET} 彻底无痕卸载 Hysteria 2 (安全清理，不损 BBR)"
+    echo -e "${CYAN} 0.${RESET} 退出脚本"
+    echo -e "${GREEN}======================================================${RESET}"
+    echo ""
 
-        read -p "请输入对应的数字以选择功能: " choice
+    read -p "请输入对应的数字以选择功能: " choice
 
-        case $choice in
-            1)
-                install_hysteria2
-                ;;
-            2)
-                read -p "确定要彻底无痕卸载 Hysteria 2 吗？[y/N]: " confirm
-                if [[ "$confirm" =~ ^[Yy]$ ]]; then uninstall_hysteria2; fi
-                ;;
-            3)
-                manage_warp_split
-                ;;
-            0)
-                echo "已退出脚本。"
-                exit 0
-                ;;
-            *)
-                echo -e "${RED}输入错误，请输入有效的数字选项。${RESET}"
-                sleep 2
-                ;;
-        esac
-    done
+    case $choice in
+        1)
+            install_hysteria2
+            ;;
+        2)
+            read -p "您确定要彻底卸载 Hysteria 2、清理所有网络规则并删除此脚本自身吗？[y/N]: " confirm
+            if [[ "$confirm" =~ ^[Yy]$ ]]; then
+                uninstall_hysteria2
+            else
+                echo -e "${YELLOW}已取消卸载操作。${RESET}"
+            fi
+            ;;
+        0)
+            echo "已退出脚本。"
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}输入错误，请输入有效的数字选项。${RESET}"
+            sleep 2
+            show_menu
+            ;;
+    esac
 }
 
 show_menu
